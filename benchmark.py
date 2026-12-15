@@ -3,6 +3,7 @@ import json
 import os
 import platform
 import subprocess
+import sys
 from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime
 from itertools import groupby
@@ -29,6 +30,7 @@ class Arguments(argparse.Namespace):
     warmups: int
     storage: StorageMode
     format: Literal["table", "markdown", "json"]
+    update_readme: bool
 
 
 def at_least(minimum: int) -> Callable[[str], int]:
@@ -190,29 +192,46 @@ def print_tables(report: Report) -> None:
     console.print(details)
 
 
-def print_markdown(report: Report) -> None:
-    print("## Results\n")
-    print("Median wall times in milliseconds. " + COMPARISON_NOTE[0] + "\n")
+def markdown_lines(report: Report, extra_sections: Iterable[str] = ()) -> Iterator[str]:
+    yield "## Results\n"
+    yield "Median wall times in milliseconds. " + COMPARISON_NOTE[0] + "\n"
     for title, rows in comparison_sections(report):
-        print(f"### {title}\n")
-        print("| Workload | DuckDB (ms) | GeoPolars (ms) | Ratio |")
-        print("| --- | ---: | ---: | ---: |")
+        yield f"### {title}\n"
+        yield "| Workload | DuckDB (ms) | GeoPolars (ms) | Ratio |"
+        yield "| --- | ---: | ---: | ---: |"
         for label, duck, geo, ratio in rows:
             duck_ms, geo_ms = f"{duck:,.3f}", f"{geo:,.3f}"
             if duck < geo:
                 duck_ms = f"**{duck_ms}**"
             elif geo < duck:
                 geo_ms = f"**{geo_ms}**"
-            print(f"| {label} | {duck_ms} | {geo_ms} | {ratio} |")
-        print()
-    print("### Run settings\n")
-    print("| Setting | Value |")
-    print("| --- | --- |")
+            yield f"| {label} | {duck_ms} | {geo_ms} | {ratio} |"
+        yield ""
+    yield from extra_sections
+    yield "### Run settings\n"
+    yield "| Setting | Value |"
+    yield "| --- | --- |"
     for label, value in settings_rows(report):
-        print(f"| {label} | {value} |")
+        yield f"| {label} | {value} |"
     if transfer := report["transfer"]:
-        print(f"\nPublic input: [NYC Taxi Zones GeoParquet]({transfer['source']}).")
-        print(f"\nDownloaded file SHA-256: `{transfer['sha256']}`.")
+        yield f"\nPublic input: [NYC Taxi Zones GeoParquet]({transfer['source']})."
+        yield f"\nDownloaded file SHA-256: `{transfer['sha256']}`."
+
+
+def update_readme(path: Path, markdown: str) -> None:
+    start, end = "<!-- benchmark:start -->", "<!-- benchmark:end -->"
+    current = path.read_text(encoding="utf-8")
+    before, _, rest = current.partition(start)
+    _, closing, after = rest.partition(end)
+    if not closing or current.count(start) != 1 or current.count(end) != 1:
+        raise ValueError(f"{path.name} must have one ordered pair of benchmark markers")
+    with TemporaryDirectory(dir=path.parent) as directory:
+        replacement = Path(directory) / path.name
+        replacement.write_text(
+            f"{before}{start}\n\n{markdown.rstrip()}\n\n{end}{after}", encoding="utf-8"
+        )
+        replacement.chmod(path.stat().st_mode)
+        replacement.replace(path)
 
 
 def main() -> None:
@@ -235,6 +254,11 @@ def main() -> None:
         default="table",
         help="output format (default: table); JSON includes all trial timings",
     )
+    parser.add_argument(
+        "--update-readme",
+        action="store_true",
+        help="run all workloads, including GeoParquet 2 range scans, and refresh README.md",
+    )
     args = parser.parse_args(namespace=Arguments())
     config: Config = {
         "points": args.points,
@@ -243,7 +267,7 @@ def main() -> None:
         "threads": args.threads,
         "trials": args.trials,
         "warmups": args.warmups,
-        "storage": args.storage,
+        "storage": "matrix" if args.update_readme else args.storage,
     }
 
     os.environ["POLARS_MAX_THREADS"] = str(config["threads"])
@@ -260,10 +284,40 @@ def main() -> None:
         "host": host,
         "started_at_utc": started_at_utc,
     }
-    if args.format == "json":
+    if args.update_readme:
+        import range_benchmark
+
+        scans = range_benchmark.run_trials(
+            config["trials"], config["threads"], warmups=config["warmups"]
+        )
+        markdown = "\n".join(
+            markdown_lines(report, range_benchmark.markdown_lines(scans))
+        )
+        path = Path(__file__).with_name("README.md")
+        update_readme(path, markdown)
+        print(f"Updated {path.name}", file=sys.stderr)
+
+        if args.format == "json":
+            print(
+                json.dumps(
+                    {
+                        **report,
+                        "range_scan": range_benchmark.json_data(
+                            scans, config["threads"], config["warmups"], host
+                        ),
+                    },
+                    indent=2,
+                )
+            )
+        elif args.format == "markdown":
+            print(markdown)
+        else:
+            print_tables(report)
+            range_benchmark.print_table(scans)
+    elif args.format == "json":
         print(json.dumps(report, indent=2))
     elif args.format == "markdown":
-        print_markdown(report)
+        print("\n".join(markdown_lines(report)))
     else:
         print_tables(report)
 

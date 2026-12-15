@@ -7,6 +7,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "duckdb==2.0.1",
     "geopolars==0.1.0",
+    "niquests>=3.21",
     "polars==2.0.0",
     "pyarrow==24.0.0",
     "rich>=14",
