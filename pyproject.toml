@@ -1,0 +1,29 @@
+[project]
+name = "duckdb-geopolars-benchmarks"
+version = "0.1.0"
+description = "Geospatial workload benchmarks for DuckDB and GeoPolars"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "duckdb==2.0.1",
+    "geopolars==0.1.0",
+    "polars==2.0.0",
+    "pyarrow==24.0.0",
+    "rich>=14",
+]
+
+[dependency-groups]
+dev = [
+    "pyarrow-stubs>=20",
+    "ruff>=0.15",
+    "ty>=1.4",
+]
+
+[tool.uv]
+package = false
+
+[tool.ruff.lint]
+extend-select = ["I", "UP"]
+
+[tool.ty.terminal]
+error-on-warning = true
