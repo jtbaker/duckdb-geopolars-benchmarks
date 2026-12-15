@@ -8,7 +8,7 @@ from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter_ns
-from typing import cast
+from typing import TypedDict, cast
 
 import duckdb
 import niquests
@@ -19,20 +19,116 @@ from rich.table import Table
 
 from measurement import Host
 
-URL = (
-    "https://parquetry.geomermaids.com/osm/2026-12-01/"
-    "country=US/state=US-NY/buildings.parquet"
+RELEASE = "2026-11-18.0"
+CATALOG_URL = f"https://stac.overturemaps.org/{RELEASE}/collections.parquet"
+type BBox = tuple[float, float, float, float]
+VIEWPORTS: tuple[tuple[str, BBox, int], ...] = (
+    ("New York", (-73.94, 40.72, -73.90, 40.76), 16_192),
+    ("London", (-0.13, 51.49, -0.07, 51.53), 17_921),
+    ("Tokyo", (139.75, 35.66, 139.78, 35.69), 10_284),
 )
-VIEWPORT = (-73.99, 40.75, -73.98, 40.76)
-FILE_BYTES = 343_104_901
-EXPECTED_COUNT = 651
-# The covering uses Float32. Widen the coarse test by more than half an ULP at ±180°.
-PADDING = 0.00002
+# Catalog file envelopes can be rounded to Float32. Widen only the file-level test.
+CATALOG_PADDING = 0.00002
 DUCK_QUERY = """
     SELECT count(*) FROM read_parquet(?)
-    WHERE geometry && ST_MakeEnvelope(?, ?, ?, ?)
+    WHERE bbox.xmin <= ? AND bbox.xmax >= ?
+      AND bbox.ymin <= ? AND bbox.ymax >= ?
       AND ST_Within(geometry, ST_MakeEnvelope(?, ?, ?, ?))
 """
+
+
+class Bounds(TypedDict):
+    xmin: float
+    ymin: float
+    xmax: float
+    ymax: float
+
+
+CatalogAsset = TypedDict("CatalogAsset", {"href": str, "file:size": int})
+
+
+class CatalogRow(TypedDict):
+    type: str
+    collection: str
+    num_rows: int
+    num_row_groups: int
+    bbox: Bounds
+    assets: dict[str, CatalogAsset]
+
+
+@dataclass(frozen=True)
+class Shard:
+    url: str
+    size: int
+    row_groups: int
+
+
+@dataclass(frozen=True)
+class Plan:
+    name: str
+    bounds: BBox
+    expected_count: int
+    shards: list[Shard]
+
+
+@dataclass(frozen=True)
+class Inventory:
+    file_count: int
+    file_bytes: int
+    feature_count: int
+    row_group_count: int
+    catalog_bytes: int
+
+
+def load_plans() -> tuple[Inventory, list[Plan]]:
+    with niquests.get(CATALOG_URL, timeout=30) as response:
+        response.raise_for_status()
+        data = response.content
+    columns = [
+        "type",
+        "collection",
+        "num_rows",
+        "num_row_groups",
+        "bbox",
+        "assets.aws.href",
+        "assets.aws.file:size",
+    ]
+    rows = cast(
+        list[CatalogRow],
+        pq.ParquetFile(io.BytesIO(data)).read(columns=columns).to_pylist(),
+    )
+    buildings = [
+        row
+        for row in rows
+        if row["type"] == "Feature" and row["collection"] == "building"
+    ]
+    inventory = Inventory(
+        len(buildings),
+        sum(row["assets"]["aws"]["file:size"] for row in buildings),
+        sum(row["num_rows"] for row in buildings),
+        sum(row["num_row_groups"] for row in buildings),
+        len(data),
+    )
+    plans = []
+    for name, bounds, count in VIEWPORTS:
+        xmin, ymin, xmax, ymax = bounds
+        shards = []
+        for row in buildings:
+            bbox = row["bbox"]
+            if (
+                bbox["xmin"] <= xmax + CATALOG_PADDING
+                and bbox["xmax"] >= xmin - CATALOG_PADDING
+                and bbox["ymin"] <= ymax + CATALOG_PADDING
+                and bbox["ymax"] >= ymin - CATALOG_PADDING
+            ):
+                asset = row["assets"]["aws"]
+                shards.append(
+                    Shard(asset["href"], asset["file:size"], row["num_row_groups"])
+                )
+        if not shards:
+            raise RuntimeError(f"No Overture building files overlap {name}")
+        plans.append(Plan(name, bounds, count, shards))
+    return inventory, plans
 
 
 @dataclass(frozen=True)
@@ -45,46 +141,68 @@ class Sample:
     get_bytes: int
 
 
-def check_sample(sample: Sample) -> None:
-    if sample.matches != EXPECTED_COUNT:
+def check_sample(sample: Sample, plan: Plan) -> None:
+    if sample.matches != plan.expected_count:
         raise RuntimeError(
-            f"Expected {EXPECTED_COUNT:,} buildings, got {sample.matches:,}"
+            f"{plan.name}: expected {plan.expected_count:,} buildings, got {sample.matches:,}"
         )
     if not 0 < sample.row_groups < sample.total_groups:
         raise RuntimeError("The viewport did not prune Parquet row groups")
-    if not 0 < sample.get_bytes < FILE_BYTES or not sample.range_gets:
-        raise RuntimeError("Expected partial HTTP reads of the pinned file")
+    if (
+        not 0 < sample.get_bytes < sum(shard.size for shard in plan.shards)
+        or not sample.range_gets
+    ):
+        raise RuntimeError(
+            f"{plan.name}: expected partial HTTP reads of the selected files"
+        )
 
 
-def scan_stats(operators: list[dict[str, object]]) -> tuple[int, int]:
+def scanned_groups(operators: list[dict[str, object]]) -> int:
     for operator in operators:
         if operator["type"] == "TABLE_SCAN":
-            return cast(int, operator["row_groups_scanned"]), cast(
-                int, operator["total_row_groups_to_scan"]
-            )
+            return cast(int, operator["row_groups_scanned"])
         if children := operator.get("children"):
-            return scan_stats(cast(list[dict[str, object]], children))
+            return scanned_groups(cast(list[dict[str, object]], children))
     raise RuntimeError("DuckDB profile did not record a Parquet table scan")
 
 
-def duck_sample(con: duckdb.DuckDBPyConnection, profile: Path) -> Sample:
-    con.execute("CALL truncate_duckdb_logs()")
-    con.execute("SET enable_profiling = 'json'")
-    start = perf_counter_ns()
-    count = con.execute(DUCK_QUERY, [URL, *VIEWPORT, *VIEWPORT]).fetchone()
-    elapsed = (perf_counter_ns() - start) / 1_000_000
-    con.execute("PRAGMA disable_profiling")
+def duck_sample(plan: Plan, threads: int, profile: Path) -> Sample:
+    xmin, ymin, xmax, ymax = plan.bounds
+    urls = [shard.url for shard in plan.shards]
+    with duckdb.connect(
+        config={
+            "threads": threads,
+            "enable_external_file_cache": False,
+            "parquet_metadata_cache": False,
+        }
+    ) as con:
+        con.load_extension("spatial")
+        con.load_extension("httpfs")
+        con.execute("SET enable_http_metadata_cache = false")
+        con.execute("CALL enable_logging('HTTP')")
+        con.execute(
+            "SET tracked_metrics = ['operator.type', 'operator.row_groups_scanned']"
+        )
+        con.execute("SET enable_profiling = 'json'")
+        con.execute("SET profiling_output = ?", [str(profile)])
+        start = perf_counter_ns()
+        count = con.execute(
+            DUCK_QUERY, [urls, xmax, xmin, ymax, ymin, *plan.bounds]
+        ).fetchone()
+        elapsed = (perf_counter_ns() - start) / 1_000_000
+        con.execute("PRAGMA disable_profiling")
+        response = con.execute(
+            """
+            SELECT count(*) FILTER (WHERE response.status = 'PartialContent_206'),
+                   count(*), sum(CAST(response.headers['Content-Length'] AS BIGINT))
+            FROM duckdb_logs_parsed('HTTP')
+            WHERE request.type = 'GET' AND list_contains(?, request.url)
+            """,
+            [urls],
+        ).fetchone()
     assert count is not None
-    scanned, total = scan_stats(json.loads(profile.read_text())["operator"])
-    response = con.execute(
-        """
-        SELECT count(*) FILTER (WHERE response.status = 'PartialContent_206'),
-               count(*), sum(CAST(response.headers['Content-Length'] AS BIGINT))
-        FROM duckdb_logs_parsed('HTTP')
-        WHERE request.type = 'GET' AND request.url = ?
-    """,
-        [URL],
-    ).fetchone()
+    scanned = scanned_groups(json.loads(profile.read_text())["operator"])
+    total = sum(shard.row_groups for shard in plan.shards)
     assert response is not None
     ranges, gets, body_bytes = response
     if ranges != gets:
@@ -92,16 +210,16 @@ def duck_sample(con: duckdb.DuckDBPyConnection, profile: Path) -> Sample:
     return Sample(elapsed, count[0], scanned, total, ranges, body_bytes or 0)
 
 
-def overlapping_groups(file: pq.ParquetFile) -> list[int]:
-    xmin, ymin, xmax, ymax = VIEWPORT
+def overlapping_groups(file: pq.ParquetFile, bounds: BBox) -> list[int]:
+    xmin, ymin, xmax, ymax = bounds
     column_indices = {
         file.schema.column(i).path: i for i in range(file.metadata.num_columns)
     }
     tests = (
-        (column_indices["bbox.xmin"], True, xmax + PADDING),
-        (column_indices["bbox.ymin"], True, ymax + PADDING),
-        (column_indices["bbox.xmax"], False, xmin - PADDING),
-        (column_indices["bbox.ymax"], False, ymin - PADDING),
+        (column_indices["bbox.xmin"], True, xmax),
+        (column_indices["bbox.ymin"], True, ymax),
+        (column_indices["bbox.xmax"], False, xmin),
+        (column_indices["bbox.ymax"], False, ymin),
     )
     selected = []
     for i in range(file.num_row_groups):
@@ -178,133 +296,172 @@ class RangeFile(io.RawIOBase):
         return data
 
 
-def arrow_sample() -> Sample:
+def arrow_sample(plan: Plan) -> Sample:
     import geopolars as geo
     import polars as pl
 
-    start = perf_counter_ns()
-    with niquests.Session() as session, RangeFile(session, URL, FILE_BYTES) as source:
-        # PyArrow 24 supports this keyword; the installed stubs target version 20.
-        file = pq.ParquetFile(
-            pa.PythonFile(source, mode="r"),
-            arrow_extensions_enabled=False,  # ty: ignore[unknown-argument]
-            pre_buffer=True,
-        )
-        groups = overlapping_groups(file)
-        total = file.num_row_groups
-        features = file.read_row_groups(groups, columns=["bbox", "geometry"])
-    xmin, ymin, xmax, ymax = VIEWPORT
+    xmin, ymin, xmax, ymax = plan.bounds
     bbox = pl.col("bbox").struct.field
-    frame = cast(pl.DataFrame, pl.from_arrow(features, rechunk=False))
-    candidates = frame.filter(
-        (bbox("xmin") <= xmax + PADDING)
-        & (bbox("ymin") <= ymax + PADDING)
-        & (bbox("xmax") >= xmin - PADDING)
-        & (bbox("ymax") >= ymin - PADDING)
+    coarse = (
+        (bbox("xmin") <= xmax)
+        & (bbox("ymin") <= ymax)
+        & (bbox("xmax") >= xmin)
+        & (bbox("ymax") >= ymin)
     )
     corners = ((xmin, ymin), (xmin, ymax), (xmax, ymax), (xmax, ymin), (xmin, ymin))
     polygon = "POLYGON((" + ",".join(f"{x} {y}" for x, y in corners) + "))"
     viewport = geo.from_wkt(pl.lit(polygon), geo.PolygonXY)
     geometry = geo.from_wkb("geometry", geo.MultiPolygonXY)
     # DE-9IM Within: interiors intersect, and neither interior nor boundary meets the exterior.
-    matches = candidates.filter(
-        geo.relate(geometry, viewport).str.contains(r"^[012].F..F...$")
-    ).height
+    within = geo.relate(geometry, viewport).str.contains(r"^[012].F..F...$")
+    matches = scanned = total = gets = body_bytes = 0
+    start = perf_counter_ns()
+    with niquests.Session() as session:
+        for shard in plan.shards:
+            with RangeFile(session, shard.url, shard.size) as source:
+                file = pq.ParquetFile(pa.PythonFile(source, mode="r"), pre_buffer=True)
+                groups = overlapping_groups(file, plan.bounds)
+                scanned += len(groups)
+                total += file.num_row_groups
+                if groups:
+                    features = file.read_row_groups(
+                        groups, columns=["bbox", "geometry"]
+                    )
+                    frame = cast(pl.DataFrame, pl.from_arrow(features, rechunk=False))
+                    matches += frame.filter(coarse).filter(within).height
+                gets += source.gets
+                body_bytes += source.body_bytes
     elapsed = (perf_counter_ns() - start) / 1_000_000
-    return Sample(elapsed, matches, len(groups), total, source.gets, source.body_bytes)
+    return Sample(elapsed, matches, scanned, total, gets, body_bytes)
 
 
-type RangeSamples = dict[str, list[Sample]]
-HEADERS = ("Engine", "Median ms", "Matches", "Row groups", "Range GETs", "GET bytes")
+@dataclass(frozen=True)
+class QueryResults:
+    plan: Plan
+    samples: dict[str, list[Sample]]
+
+
+@dataclass(frozen=True)
+class RangeRun:
+    inventory: Inventory
+    queries: list[QueryResults]
+    trials: int
+    threads: int
+    warmups: int
+
+
+HEADERS = (
+    "Viewport",
+    "Engine",
+    "Median ms",
+    "Matches",
+    "Files",
+    "Row groups",
+    "Range GETs",
+    "GET bytes",
+)
 TRANSFER_NOTE = (
-    "GET counts and payload bytes are from the last trial; HEAD requests are excluded."
+    "Files: STAC candidates / global files. Row groups: scanned / groups in candidate files. "
+    "GET counts and bytes are from the last trial and exclude the catalog download."
 )
 
 
-def run_trials(trials: int, threads: int, *, warmups: int = 0) -> RangeSamples:
-    duck_samples: list[Sample] = []
-    arrow_samples: list[Sample] = []
-    with (
-        TemporaryDirectory(prefix="geo-range-") as folder,
-        duckdb.connect(
-            config={"threads": threads, "enable_external_file_cache": False}
-        ) as con,
-    ):
+def run_trials(trials: int, threads: int, *, warmups: int = 0) -> RangeRun:
+    inventory, plans = load_plans()
+    with duckdb.connect() as con:
         for extension in ("spatial", "httpfs"):
             con.install_extension(extension)
-            con.load_extension(extension)
-        con.execute("CALL enable_logging('HTTP')")
+
+    queries = []
+    with TemporaryDirectory(prefix="geo-range-") as folder:
         profile = Path(folder) / "profile.json"
-        con.execute("SET enable_profiling = 'json'")
-        con.execute("SET profiling_output = ?", [str(profile)])
-        con.execute("PRAGMA disable_profiling")
-        con.execute(
-            "SET tracked_metrics = ['operator.type', 'operator.row_groups_scanned', 'operator.total_row_groups_to_scan']"
-        )
-        for trial in range(warmups + trials):
-            if trial % 2 == 0:
-                duck, arrow = duck_sample(con, profile), arrow_sample()
-            else:
-                arrow, duck = arrow_sample(), duck_sample(con, profile)
-            check_sample(duck)
-            check_sample(arrow)
-            if trial >= warmups:
-                duck_samples.append(duck)
-                arrow_samples.append(arrow)
-    return {"DuckDB": duck_samples, "GeoPolars + PyArrow": arrow_samples}
+        for plan in plans:
+            duck_samples: list[Sample] = []
+            arrow_samples: list[Sample] = []
+            for trial in range(warmups + trials):
+                if trial % 2 == 0:
+                    duck, arrow = (
+                        duck_sample(plan, threads, profile),
+                        arrow_sample(plan),
+                    )
+                else:
+                    arrow, duck = (
+                        arrow_sample(plan),
+                        duck_sample(plan, threads, profile),
+                    )
+                check_sample(duck, plan)
+                check_sample(arrow, plan)
+                if trial >= warmups:
+                    duck_samples.append(duck)
+                    arrow_samples.append(arrow)
+            queries.append(
+                QueryResults(
+                    plan, {"DuckDB": duck_samples, "GeoPolars + PyArrow": arrow_samples}
+                )
+            )
+    return RangeRun(inventory, queries, trials, threads, warmups)
 
 
-def summary_rows(samples: RangeSamples) -> Iterator[tuple[str, ...]]:
-    for name, scans in samples.items():
-        last = scans[-1]
-        yield (
-            name,
-            f"{median(scan.elapsed_ms for scan in scans):,.1f}",
-            f"{last.matches:,}",
-            f"{last.row_groups}/{last.total_groups}",
-            str(last.range_gets),
-            f"{last.get_bytes:,}",
-        )
+def summary_rows(run: RangeRun) -> Iterator[tuple[str, ...]]:
+    for query in run.queries:
+        for name, scans in query.samples.items():
+            last = scans[-1]
+            yield (
+                query.plan.name,
+                name,
+                f"{median(scan.elapsed_ms for scan in scans):,.1f}",
+                f"{last.matches:,}",
+                f"{len(query.plan.shards)}/{run.inventory.file_count}",
+                f"{last.row_groups}/{last.total_groups}",
+                str(last.range_gets),
+                f"{last.get_bytes:,}",
+            )
 
 
-def print_table(samples: RangeSamples) -> None:
-    table = Table(title="Midtown Manhattan buildings over HTTPS", caption=TRANSFER_NOTE)
-    table.add_column(HEADERS[0])
-    for header in HEADERS[1:]:
+def inventory_summary(inventory: Inventory) -> str:
+    return (
+        f"{inventory.feature_count:,} buildings in {inventory.file_count:,} files "
+        f"({inventory.file_bytes / 1e9:,.1f} GB, {inventory.row_group_count:,} row groups). "
+        f"Shared STAC index: {inventory.catalog_bytes:,} bytes."
+    )
+
+
+def print_table(run: RangeRun) -> None:
+    console = Console()
+    console.print(inventory_summary(run.inventory))
+    table = Table(
+        title=f"Overture {RELEASE} global buildings over HTTPS", caption=TRANSFER_NOTE
+    )
+    for header in HEADERS[:2]:
+        table.add_column(header)
+    for header in HEADERS[2:]:
         table.add_column(header, justify="right")
-    for row in summary_rows(samples):
+    for row in summary_rows(run):
         table.add_row(*row)
-    Console().print(table)
+    console.print(table)
 
 
-def markdown_lines(samples: RangeSamples) -> Iterator[str]:
-    yield "### NYC buildings: GeoParquet 2 range scans\n"
-    yield f"[New York buildings snapshot]({URL}), {FILE_BYTES:,} bytes. Viewport (xmin, ymin, xmax, ymax): `{VIEWPORT}`.\n"
+def markdown_lines(run: RangeRun) -> Iterator[str]:
+    yield "### Overture global buildings: HTTPS predicate pushdown\n"
+    yield f"[Overture {RELEASE} STAC index]({CATALOG_URL}). {inventory_summary(run.inventory)}\n"
     yield "| " + " | ".join(HEADERS) + " |"
-    yield "| --- | ---: | ---: | ---: | ---: | ---: |"
-    for row in summary_rows(samples):
+    yield "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"
+    for row in summary_rows(run):
         yield "| " + " | ".join(row) + " |"
     yield f"\n{TRANSFER_NOTE}\n"
+    yield "Viewport bounds (xmin, ymin, xmax, ymax): "
+    yield (
+        "; ".join(f"{query.plan.name} `{query.plan.bounds}`" for query in run.queries)
+        + ".\n"
+    )
 
 
-def json_data(
-    samples: RangeSamples,
-    threads: int,
-    warmups: int,
-    host: Host,
-) -> dict[str, object]:
+def json_data(run: RangeRun, host: Host) -> dict[str, object]:
     return {
-        "url": URL,
-        "viewport": VIEWPORT,
-        "file_bytes": FILE_BYTES,
-        "trials": len(samples["DuckDB"]),
-        "threads": threads,
-        "warmups": warmups,
+        "release": RELEASE,
+        "catalog_url": CATALOG_URL,
         "host": host,
-        "samples": {
-            name: [asdict(sample) for sample in scans]
-            for name, scans in samples.items()
-        },
+        **asdict(run),
     }
 
 
@@ -312,7 +469,7 @@ def main() -> None:
     from benchmark import at_least, host_metadata
 
     parser = argparse.ArgumentParser(
-        description="Benchmark a selective HTTPS GeoParquet 2 viewport query."
+        description="Benchmark HTTPS predicate pushdown over Overture's global buildings."
     )
     parser.add_argument("--trials", type=at_least(1), default=3)
     parser.add_argument("--threads", type=at_least(1), default=4)
@@ -321,9 +478,7 @@ def main() -> None:
     os.environ["POLARS_MAX_THREADS"] = str(args.threads)
     samples = run_trials(args.trials, args.threads)
     if args.format == "json":
-        print(
-            json.dumps(json_data(samples, args.threads, 0, host_metadata()), indent=2)
-        )
+        print(json.dumps(json_data(samples, host_metadata()), indent=2))
     else:
         print_table(samples)
 

@@ -257,7 +257,7 @@ def main() -> None:
     parser.add_argument(
         "--update-readme",
         action="store_true",
-        help="run all workloads, including GeoParquet 2 range scans, and refresh README.md",
+        help="run all workloads, including Overture range scans, and refresh README.md",
     )
     args = parser.parse_args(namespace=Arguments())
     config: Config = {
@@ -302,9 +302,7 @@ def main() -> None:
                 json.dumps(
                     {
                         **report,
-                        "range_scan": range_benchmark.json_data(
-                            scans, config["threads"], config["warmups"], host
-                        ),
+                        "range_scan": range_benchmark.json_data(scans, host),
                     },
                     indent=2,
                 )
