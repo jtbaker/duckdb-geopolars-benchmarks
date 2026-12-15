@@ -7,7 +7,6 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
-from time import perf_counter_ns
 from typing import TypedDict, cast
 
 import duckdb
@@ -18,6 +17,13 @@ from rich.console import Console
 from rich.table import Table
 
 from measurement import Host
+from profiling import (
+    RESOURCE_HEADERS,
+    RESOURCE_NOTE,
+    ResourceUsage,
+    measure_resources,
+    resource_summary,
+)
 
 RELEASE = "2026-11-18.0"
 CATALOG_URL = f"https://stac.overturemaps.org/{RELEASE}/collections.parquet"
@@ -134,6 +140,7 @@ def load_plans() -> tuple[Inventory, list[Plan]]:
 @dataclass(frozen=True)
 class Sample:
     elapsed_ms: float
+    resources: ResourceUsage
     matches: int
     row_groups: int
     total_groups: int
@@ -185,11 +192,11 @@ def duck_sample(plan: Plan, threads: int, profile: Path) -> Sample:
         )
         con.execute("SET enable_profiling = 'json'")
         con.execute("SET profiling_output = ?", [str(profile)])
-        start = perf_counter_ns()
-        count = con.execute(
-            DUCK_QUERY, [urls, xmax, xmin, ymax, ymin, *plan.bounds]
-        ).fetchone()
-        elapsed = (perf_counter_ns() - start) / 1_000_000
+        count, elapsed, resources = measure_resources(
+            lambda: con.execute(
+                DUCK_QUERY, [urls, xmax, xmin, ymax, ymin, *plan.bounds]
+            ).fetchone()
+        )
         con.execute("PRAGMA disable_profiling")
         response = con.execute(
             """
@@ -207,7 +214,7 @@ def duck_sample(plan: Plan, threads: int, profile: Path) -> Sample:
     ranges, gets, body_bytes = response
     if ranges != gets:
         raise RuntimeError("DuckDB received a non-range GET response")
-    return Sample(elapsed, count[0], scanned, total, ranges, body_bytes or 0)
+    return Sample(elapsed, resources, count[0], scanned, total, ranges, body_bytes or 0)
 
 
 def overlapping_groups(file: pq.ParquetFile, bounds: BBox) -> list[int]:
@@ -314,25 +321,32 @@ def arrow_sample(plan: Plan) -> Sample:
     geometry = geo.from_wkb("geometry", geo.MultiPolygonXY)
     # DE-9IM Within: interiors intersect, and neither interior nor boundary meets the exterior.
     within = geo.relate(geometry, viewport).str.contains(r"^[012].F..F...$")
-    matches = scanned = total = gets = body_bytes = 0
-    start = perf_counter_ns()
-    with niquests.Session() as session:
-        for shard in plan.shards:
-            with RangeFile(session, shard.url, shard.size) as source:
-                file = pq.ParquetFile(pa.PythonFile(source, mode="r"), pre_buffer=True)
-                groups = overlapping_groups(file, plan.bounds)
-                scanned += len(groups)
-                total += file.num_row_groups
-                if groups:
-                    features = file.read_row_groups(
-                        groups, columns=["bbox", "geometry"]
+
+    def query() -> tuple[int, int, int, int, int]:
+        matches = scanned = total = gets = body_bytes = 0
+        with niquests.Session() as session:
+            for shard in plan.shards:
+                with RangeFile(session, shard.url, shard.size) as source:
+                    file = pq.ParquetFile(
+                        pa.PythonFile(source, mode="r"), pre_buffer=True
                     )
-                    frame = cast(pl.DataFrame, pl.from_arrow(features, rechunk=False))
-                    matches += frame.filter(coarse).filter(within).height
-                gets += source.gets
-                body_bytes += source.body_bytes
-    elapsed = (perf_counter_ns() - start) / 1_000_000
-    return Sample(elapsed, matches, scanned, total, gets, body_bytes)
+                    groups = overlapping_groups(file, plan.bounds)
+                    scanned += len(groups)
+                    total += file.num_row_groups
+                    if groups:
+                        features = file.read_row_groups(
+                            groups, columns=["bbox", "geometry"]
+                        )
+                        frame = cast(
+                            pl.DataFrame, pl.from_arrow(features, rechunk=False)
+                        )
+                        matches += frame.filter(coarse).filter(within).height
+                    gets += source.gets
+                    body_bytes += source.body_bytes
+        return matches, scanned, total, gets, body_bytes
+
+    result, elapsed, resources = measure_resources(query)
+    return Sample(elapsed, resources, *result)
 
 
 @dataclass(frozen=True)
@@ -418,6 +432,13 @@ def summary_rows(run: RangeRun) -> Iterator[tuple[str, ...]]:
             )
 
 
+def resource_rows(run: RangeRun) -> Iterator[tuple[str, str, str, str]]:
+    for query in run.queries:
+        for engine, scans in query.samples.items():
+            rss, cpu = resource_summary([scan.resources for scan in scans])
+            yield query.plan.name, engine, rss, cpu
+
+
 def inventory_summary(inventory: Inventory) -> str:
     return (
         f"{inventory.feature_count:,} buildings in {inventory.file_count:,} files "
@@ -439,6 +460,14 @@ def print_table(run: RangeRun) -> None:
     for row in summary_rows(run):
         table.add_row(*row)
     console.print(table)
+    resource_table = Table(title="Overture CPU and memory", caption=RESOURCE_NOTE)
+    resource_table.add_column("Viewport")
+    resource_table.add_column("Engine")
+    for header in RESOURCE_HEADERS:
+        resource_table.add_column(header, justify="right")
+    for row in resource_rows(run):
+        resource_table.add_row(*row)
+    console.print(resource_table)
 
 
 def markdown_lines(run: RangeRun) -> Iterator[str]:
@@ -454,6 +483,12 @@ def markdown_lines(run: RangeRun) -> Iterator[str]:
         "; ".join(f"{query.plan.name} `{query.plan.bounds}`" for query in run.queries)
         + ".\n"
     )
+    yield "#### Overture CPU and memory\n"
+    yield "| " + " | ".join(("Viewport", "Engine", *RESOURCE_HEADERS)) + " |"
+    yield "| --- | --- | ---: | ---: |"
+    for row in resource_rows(run):
+        yield "| " + " | ".join(row) + " |"
+    yield ""
 
 
 def json_data(run: RangeRun, host: Host) -> dict[str, object]:

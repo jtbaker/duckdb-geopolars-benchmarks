@@ -9,7 +9,6 @@ from importlib.metadata import version
 from pathlib import Path
 from random import Random
 from shutil import copyfileobj
-from time import perf_counter_ns
 from typing import Literal, cast
 from urllib.request import urlopen
 
@@ -31,6 +30,7 @@ from measurement import (
     Workload,
     run_case,
 )
+from profiling import measure_resources
 
 TAXI_ZONES_URL = "https://data.source.coop/cholmes/nyc-taxi-zones/taxi_zones.parquet"
 
@@ -420,19 +420,22 @@ def benchmark(directory: Path, config: Config) -> BenchmarkResult:
             con.load_extension("httpfs")
             con.execute("SET enable_external_file_cache = false")
             local_path = directory / "taxi_zones.parquet"
-            start = perf_counter_ns()
-            with (
-                urlopen(TAXI_ZONES_URL, timeout=30) as source,
-                local_path.open("wb") as output,
-            ):
-                copyfileobj(source, output)
-            download_ms = (perf_counter_ns() - start) / 1_000_000
+
+            def download() -> None:
+                with (
+                    urlopen(TAXI_ZONES_URL, timeout=30) as source,
+                    local_path.open("wb") as output,
+                ):
+                    copyfileobj(source, output)
+
+            _, download_ms, download_resources = measure_resources(download)
             run_public(con, TAXI_ZONES_URL, local_path, measure("remote_scan"))
             run_public(con, str(local_path), local_path, measure("staged_scan"))
             with local_path.open("rb") as source:
                 transfer = {
                     "source": TAXI_ZONES_URL,
                     "download_ms": download_ms,
+                    "resources": download_resources,
                     "bytes": local_path.stat().st_size,
                     "sha256": file_digest(source, "sha256").hexdigest(),
                 }

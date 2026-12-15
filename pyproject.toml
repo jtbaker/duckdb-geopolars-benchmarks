@@ -9,6 +9,7 @@ dependencies = [
     "geopolars==0.1.0",
     "niquests>=3.21",
     "polars==2.0.0",
+    "psutil>=7.2",
     "pyarrow==24.0.0",
     "rich>=14",
 ]

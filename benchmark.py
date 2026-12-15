@@ -17,6 +17,7 @@ from rich.table import Table
 from rich.text import Text
 
 from measurement import Config, Host, Measurement, Report, StorageMode
+from profiling import RESOURCE_HEADERS, RESOURCE_NOTE, resource_summary
 
 type ComparisonRow = tuple[str, float, float, str]
 
@@ -47,34 +48,58 @@ COMPARISON_NOTE = (
     "Ratio = DuckDB / GeoPolars. Above 1 favors GeoPolars.",
     "Join: DuckDB native vs. Polars bbox + GeoPolars `relate`.",
 )
+STORAGE_LABELS = {
+    "local_resident": "Synthetic: local files and preloaded geometry",
+    "remote_scan": "NYC taxi zones: direct HTTPS scans",
+    "staged_scan": "NYC taxi zones: local scans after download",
+}
+WORKLOAD_LABELS = {
+    "load_csv_points": "Load CSV points",
+    "load_geoparquet_polygons": "Load GeoParquet",
+    "point_in_polygon_join": "Point-in-polygon join",
+    "grouped_polygon_area": "Grouped polygon area",
+    "load_taxi_zones": "Load GeoParquet",
+    "taxi_centroid_join": "Centroid-in-zone join",
+    "taxi_grouped_area": "Area by borough",
+}
+PROFILE_HEADERS = ("Storage", "Workload", "Engine", *RESOURCE_HEADERS)
 
 
 def comparison_sections(
     report: Report,
 ) -> Iterator[tuple[str, Iterator[ComparisonRow]]]:
-    labels = {
-        "local_resident": "Synthetic: local files and preloaded geometry",
-        "remote_scan": "NYC taxi zones: direct HTTPS scans",
-        "staged_scan": "NYC taxi zones: local scans after download",
-    }
     for storage, rows in groupby(report["benchmarks"], key=lambda row: row["storage"]):
-        yield labels[storage], comparison_rows(rows)
+        yield STORAGE_LABELS[storage], comparison_rows(rows)
 
 
 def comparison_rows(records: Iterable[Measurement]) -> Iterator[ComparisonRow]:
-    workload_labels = {
-        "load_csv_points": "Load CSV points",
-        "load_geoparquet_polygons": "Load GeoParquet",
-        "point_in_polygon_join": "Point-in-polygon join",
-        "grouped_polygon_area": "Grouped polygon area",
-        "load_taxi_zones": "Load GeoParquet",
-        "taxi_centroid_join": "Centroid-in-zone join",
-        "taxi_grouped_area": "Area by borough",
-    }
     for workload, rows in groupby(records, key=lambda row: row["workload"]):
         times = {row["engine"]: row["median_ms"] for row in rows}
         duck, geo = times["duckdb"], times["geopolars"]
-        yield workload_labels[workload], duck, geo, f"{duck / geo:,.2f}×"
+        yield WORKLOAD_LABELS[workload], duck, geo, f"{duck / geo:,.2f}×"
+
+
+def resource_rows(report: Report) -> Iterator[tuple[str, ...]]:
+    storage_labels = {
+        "local_resident": "Synthetic local",
+        "remote_scan": "Taxi HTTPS",
+        "staged_scan": "Taxi downloaded",
+    }
+    engine_labels = {"duckdb": "DuckDB", "geopolars": "GeoPolars"}
+    for row in report["benchmarks"]:
+        yield (
+            storage_labels[row["storage"]],
+            WORKLOAD_LABELS[row["workload"]],
+            engine_labels[row["engine"]],
+            *resource_summary(row["resource_samples"]),
+        )
+    if transfer := report["transfer"]:
+        yield (
+            "Taxi HTTPS",
+            "One-time download",
+            "Shared",
+            *resource_summary((transfer["resources"],)),
+        )
 
 
 def host_metadata() -> Host:
@@ -182,6 +207,18 @@ def print_tables(report: Report) -> None:
         console.print(comparison)
     console.print("\n".join(COMPARISON_NOTE).replace("`", ""))
 
+    resources = Table(
+        title="Synthetic and taxi zone CPU and memory", box=box.SIMPLE_HEAVY
+    )
+    for header in PROFILE_HEADERS[:3]:
+        resources.add_column(header, overflow="fold")
+    for header in PROFILE_HEADERS[3:]:
+        resources.add_column(header, justify="right", no_wrap=True)
+    for row in resource_rows(report):
+        resources.add_row(*row)
+    console.print(resources)
+    console.print(RESOURCE_NOTE)
+
     details = Table(title="Run settings", box=box.SIMPLE, show_header=False)
     details.add_column(style="bold", no_wrap=True)
     details.add_column()
@@ -207,6 +244,13 @@ def markdown_lines(report: Report, extra_sections: Iterable[str] = ()) -> Iterat
                 geo_ms = f"**{geo_ms}**"
             yield f"| {label} | {duck_ms} | {geo_ms} | {ratio} |"
         yield ""
+    yield "### Synthetic and taxi zone CPU and memory\n"
+    yield RESOURCE_NOTE + "\n"
+    yield "| " + " | ".join(PROFILE_HEADERS) + " |"
+    yield "| --- | --- | --- | ---: | ---: |"
+    for row in resource_rows(report):
+        yield "| " + " | ".join(row) + " |"
+    yield ""
     yield from extra_sections
     yield "### Run settings\n"
     yield "| Setting | Value |"
@@ -252,7 +296,7 @@ def main() -> None:
         "--format",
         choices=("table", "markdown", "json"),
         default="table",
-        help="output format (default: table); JSON includes all trial timings",
+        help="output format (default: table); JSON includes per-trial timings and resource usage",
     )
     parser.add_argument(
         "--update-readme",

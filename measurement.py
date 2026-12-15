@@ -1,8 +1,9 @@
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from statistics import median
-from time import perf_counter_ns
 from typing import Literal, Protocol, TypedDict
+
+from profiling import ResourceUsage, measure_resources
 
 type Engine = Literal["duckdb", "geopolars"]
 type Storage = Literal["local_resident", "remote_scan", "staged_scan"]
@@ -35,12 +36,14 @@ class Measurement(TypedDict):
     method: str
     median_ms: float
     samples_ms: list[float]
+    resource_samples: list[ResourceUsage]
     storage: Storage
 
 
 class Transfer(TypedDict):
     source: str
     download_ms: float
+    resources: ResourceUsage
     bytes: int
     sha256: str
 
@@ -98,6 +101,7 @@ def run_case[DuckResult, PolarsResult](
 ) -> tuple[list[Measurement], PolarsResult]:
     duck, polars = jobs
     samples: dict[str, list[float]] = {job.method: [] for job in jobs}
+    resources: dict[str, list[ResourceUsage]] = {job.method: [] for job in jobs}
     duck_output: list[DuckResult] = []
     polars_output: list[PolarsResult] = []
 
@@ -105,15 +109,16 @@ def run_case[DuckResult, PolarsResult](
         output.clear()
         if job.prepare is not None:
             job.prepare()
-        start = perf_counter_ns()
-        result = job.run()
-        elapsed_ms = (perf_counter_ns() - start) / 1_000_000
+        if trial >= warmups:
+            result, elapsed_ms, usage = measure_resources(job.run)
+            samples[job.method].append(elapsed_ms)
+            resources[job.method].append(usage)
+        else:
+            result = job.run()
         if job.check(result) != expected:
             raise RuntimeError(
                 f"{name} ({job.method}): result differs from fixture oracle"
             )
-        if trial >= warmups:
-            samples[job.method].append(elapsed_ms)
         output.append(result)
 
     for i in range(warmups + trials):
@@ -131,6 +136,7 @@ def run_case[DuckResult, PolarsResult](
             "method": job.method,
             "median_ms": median(samples[job.method]),
             "samples_ms": samples[job.method],
+            "resource_samples": resources[job.method],
             "storage": storage,
         }
         for job in jobs
