@@ -2,7 +2,9 @@ import argparse
 import json
 import os
 import platform
+import subprocess
 from collections.abc import Callable, Iterable, Iterator
+from datetime import UTC, datetime
 from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,7 +15,7 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from measurement import Config, Measurement, Report, StorageMode
+from measurement import Config, Host, Measurement, Report, StorageMode
 
 type ComparisonRow = tuple[str, float, float, str]
 
@@ -73,8 +75,64 @@ def comparison_rows(records: Iterable[Measurement]) -> Iterator[ComparisonRow]:
         yield workload_labels[workload], duck, geo, f"{duck / geo:,.2f}×"
 
 
+def host_metadata() -> Host:
+    system, release, arch = platform.system(), platform.release(), platform.machine()
+    os_label = f"{system} {release}"
+    cpu = platform.processor() or None
+    memory_bytes = None
+    if system == "Darwin":
+        if version := platform.mac_ver()[0]:
+            os_label = f"macOS {version} (Darwin {release})"
+        values = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string", "hw.memsize"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.splitlines()
+        if len(values) == 2:
+            model, memory = values
+            cpu = model or cpu
+            if memory.isdecimal():
+                memory_bytes = int(memory)
+    elif system == "Linux":
+        try:
+            os_label = platform.freedesktop_os_release().get("PRETTY_NAME", os_label)
+        except OSError:
+            pass
+        try:
+            with Path("/proc/cpuinfo").open() as info:
+                for line in info:
+                    key, _, value = line.partition(":")
+                    if key.strip() == "model name":
+                        cpu = value.strip() or cpu
+                        break
+        except OSError:
+            pass
+        pages, page_size = os.sysconf("SC_PHYS_PAGES"), os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page_size > 0:
+            memory_bytes = pages * page_size
+    return {
+        "os": system,
+        "os_label": os_label,
+        "release": release,
+        "arch": arch,
+        "cpu": cpu,
+        "logical_cpus": os.cpu_count(),
+        "memory_bytes": memory_bytes,
+    }
+
+
 def settings_rows(report: Report) -> Iterator[tuple[str, str]]:
     config, versions, host = report["config"], report["versions"], report["host"]
+    yield "Run started (UTC)", report["started_at_utc"]
+    yield "Platform", f"{host['os_label']}, {host['arch']}"
+    cpu = [host["cpu"]] if host["cpu"] else []
+    if host["logical_cpus"] is not None:
+        cpu.append(f"{host['logical_cpus']:,} logical CPUs")
+    if cpu:
+        yield "CPU", ", ".join(cpu)
+    if host["memory_bytes"] is not None:
+        yield "Memory", f"{host['memory_bytes'] / (1 << 30):,.1f} GiB"
     yield (
         "Input",
         f"{config['points']:,} points, {config['zones']:,} zones, seed {config['seed']}",
@@ -92,7 +150,6 @@ def settings_rows(report: Report) -> Iterator[tuple[str, str]]:
             f"Python {versions['python']}, Polars {versions['polars']}, PyArrow {versions['pyarrow']}"
         ),
     )
-    yield "Host", f"{host['os']} {host['release']} ({host['arch']})"
     yield (
         "Synthetic files",
         ", ".join(
@@ -155,6 +212,7 @@ def print_markdown(report: Report) -> None:
         print(f"| {label} | {value} |")
     if transfer := report["transfer"]:
         print(f"\nPublic input: [NYC Taxi Zones GeoParquet]({transfer['source']}).")
+        print(f"\nDownloaded file SHA-256: `{transfer['sha256']}`.")
 
 
 def main() -> None:
@@ -191,17 +249,16 @@ def main() -> None:
     os.environ["POLARS_MAX_THREADS"] = str(config["threads"])
     from workloads import benchmark
 
+    host = host_metadata()
+    started_at_utc = datetime.now(UTC).isoformat(timespec="seconds")
     with TemporaryDirectory(prefix="geo-bench-") as directory:
         result = benchmark(Path(directory), config)
 
     report: Report = {
         **result,
         "config": config,
-        "host": {
-            "os": platform.system(),
-            "release": platform.release(),
-            "arch": platform.machine(),
-        },
+        "host": host,
+        "started_at_utc": started_at_utc,
     }
     if args.format == "json":
         print(json.dumps(report, indent=2))

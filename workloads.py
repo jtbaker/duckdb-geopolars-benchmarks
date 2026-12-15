@@ -4,6 +4,7 @@ import platform
 import struct
 from collections import defaultdict
 from collections.abc import Sequence
+from hashlib import file_digest
 from importlib.metadata import version
 from pathlib import Path
 from random import Random
@@ -425,13 +426,16 @@ def benchmark(directory: Path, config: Config) -> BenchmarkResult:
                 local_path.open("wb") as output,
             ):
                 copyfileobj(source, output)
-            transfer = {
-                "source": TAXI_ZONES_URL,
-                "download_ms": (perf_counter_ns() - start) / 1_000_000,
-                "bytes": local_path.stat().st_size,
-            }
+            download_ms = (perf_counter_ns() - start) / 1_000_000
             run_public(con, TAXI_ZONES_URL, local_path, measure("remote_scan"))
             run_public(con, str(local_path), local_path, measure("staged_scan"))
+            with local_path.open("rb") as source:
+                transfer = {
+                    "source": TAXI_ZONES_URL,
+                    "download_ms": download_ms,
+                    "bytes": local_path.stat().st_size,
+                    "sha256": file_digest(source, "sha256").hexdigest(),
+                }
 
     return {
         "versions": {

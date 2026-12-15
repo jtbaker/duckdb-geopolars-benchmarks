@@ -42,6 +42,17 @@ class Transfer(TypedDict):
     source: str
     download_ms: float
     bytes: int
+    sha256: str
+
+
+class Host(TypedDict):
+    os: str
+    os_label: str
+    release: str
+    arch: str
+    cpu: str | None
+    logical_cpus: int | None
+    memory_bytes: int | None
 
 
 class BenchmarkResult(TypedDict):
@@ -53,7 +64,8 @@ class BenchmarkResult(TypedDict):
 
 class Report(BenchmarkResult):
     config: Config
-    host: dict[str, str]
+    host: Host
+    started_at_utc: str
 
 
 @dataclass(frozen=True)
